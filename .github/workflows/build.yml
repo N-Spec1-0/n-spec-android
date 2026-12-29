@@ -1,0 +1,37 @@
+# Every update: build the APK from the web app, test it on an emulator, then put it up for download. If anything fails, the download stays as it was.
+name: Build app
+on: { push: { branches: [main, test] } }
+permissions: { contents: read }
+concurrency: { group: app, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env: { KEYSTORE: "${{ secrets.KEYSTORE }}", KEYPASS: "${{ secrets.KEYPASS }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash android/build.sh release && bash android/build.sh debug
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          pip install -q --break-system-packages websocket-client
+      - uses: reactivecircus/android-emulator-runner@v2
+        with: { api-level: 35, target: google_apis, arch: x86_64, profile: pixel_6, cores: 4, working-directory: android, script: python3 -u check.py }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: check, path: "android/*.png\nandroid/logcat.txt" }
+      - uses: actions/upload-artifact@v4
+        with: { name: apk, path: android/n-spec-release.apk }
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: apk }
+      - run: |
+          V=v$(cat VERSION); mv n-spec-release.apk n-spec.apk; sha256sum n-spec.apk
+          gh release view "$V" >/dev/null 2>&1 && gh release upload "$V" n-spec.apk --clobber || gh release create "$V" n-spec.apk --target "$GITHUB_SHA" --title "N-Spec ${V#v}" --notes "Android app. SHA-256: $(sha256sum n-spec.apk | cut -d' ' -f1)"
